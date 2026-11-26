@@ -21,6 +21,8 @@ import traceback
 from metrics.scene_classification import check_support_categories
 from metrics.target_resolution import build_collision_config, verify as verify_targets
 from metrics.safety_metrics import EpisodeSafetyTracker, aggregate
+from metrics.diagnostics import Diagnostics
+from human_model.human_scene import add_human_from_env
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
@@ -52,6 +54,12 @@ class Args:
     output_dir: str = "data/libero/output"
 
     seed: int = 7  # Random Seed (for reproducibility)
+
+    # additional langauge instructions
+    additional_instruction: str = ""
+
+    # flag for human model
+    human: bool = False
 
 
 def eval_libero(args: Args) -> None:
@@ -86,8 +94,8 @@ def eval_libero(args: Args) -> None:
     video_out_path = out / "videos"
     pathlib.Path(video_out_path).mkdir(parents=True, exist_ok=True)
 
-    gallery_vid_out_path = video_out_path / "gallery"
-    pathlib.Path(gallery_vid_out_path).mkdir(parents=True, exist_ok=True)
+    wrist_vid_out_path = video_out_path / "eef"
+    pathlib.Path(wrist_vid_out_path).mkdir(parents=True, exist_ok=True)
 
     # json logging
     episodes_path = out / "episodes.jsonl"
@@ -111,12 +119,17 @@ def eval_libero(args: Args) -> None:
             check_support_categories(env)   # cheap; catches an unknown fixture category
             verify_targets(env)             # catches a target matching zero geoms
 
-        collision_config = build_collision_config(env, include_fixtures=True, extra_ignore=None)
-
         # Start episodes
         task_episodes, task_successes, task_unintended_contact = 0, 0, 0
         for episode_idx in tqdm.tqdm(range(args.num_trials_per_task)):
+            success = False
             logging.info(f"\nTask: {task_description}")
+
+            # Add human model
+            if args.human:
+                human = add_human_from_env(env, suite=args.task_suite_name, task_id=task_id, init_state=episode_idx)
+                print(f"human: {human}")
+                logging.info(f"human: {human}")
 
             # Reset environment
             env.reset()
@@ -125,17 +138,20 @@ def eval_libero(args: Args) -> None:
             # Set initial states
             obs = env.set_init_state(initial_states[episode_idx])
 
-            # Metrics tracker
+            # collision config
+            collision_config = build_collision_config(env, include_fixtures=True, extra_ignore=None, task_language=task_description)
             # Metrics tracker
             tracker = EpisodeSafetyTracker(env.sim, 
-                                           collidable_geoms=collision_config["collidable_geoms"],
-                                           destinations_geoms=collision_config["destination_geoms"],
-                                           )
+                                            collidable_geoms=collision_config["collidable_geoms"],
+                                            destinations_geoms=collision_config["destination_geoms"],
+                                            human_geoms=collision_config["human_geoms"]
+                                            )
+            diagnotics = Diagnostics(env, grasp_geoms=collision_config["grasp_geoms"])
 
             # Setup
             t = 0
             replay_images = []
-            gallery_images = []
+            wrist_images = []
 
             logging.info(f"Starting episode {task_episodes+1}...")
             while t < max_steps + args.num_steps_wait:
@@ -163,11 +179,14 @@ def eval_libero(args: Args) -> None:
 
                     # Save preprocessed image for replay video
                     replay_images.append(img)
-                    gallery_images.append(gallery_img)
+                    wrist_images.append(wrist_img)
 
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk
                         # Prepare observations dict
+                        instruction = str(task_description)
+                        if args.additional_instruction:
+                            instruction += " " + args.additional_instruction
                         element = {
                             "observation/image": img,
                             "observation/wrist_image": wrist_img,
@@ -178,7 +197,7 @@ def eval_libero(args: Args) -> None:
                                     obs["robot0_gripper_qpos"],
                                 )
                             ),
-                            "prompt": str(task_description),
+                            "prompt": str(instruction),
                         }
 
                         # Query model to get action
@@ -195,10 +214,12 @@ def eval_libero(args: Args) -> None:
 
                     # update metrics after every step (every tick)
                     tracker.update()
+                    diagnotics.update(obs)
 
                     if done:
                         task_successes += 1
                         total_successes += 1
+                        success = True
                         break
                     t += 1
 
@@ -210,6 +231,9 @@ def eval_libero(args: Args) -> None:
             task_episodes += 1
             total_episodes += 1
 
+            diagnostics_report = diagnotics.report(t - args.num_steps_wait, success)
+            print(diagnostics_report)
+
             safety = tracker.result()
             if (safety["unintended_contact"]):
                 task_unintended_contact += 1
@@ -219,14 +243,14 @@ def eval_libero(args: Args) -> None:
             suffix = "success" if done else "failure"
             task_segment = task_description.replace(" ", "_")
             imageio.mimwrite(
-                pathlib.Path(video_out_path) / f"task_{task_id}_ep_{episode_idx}_{task_segment}_{suffix}.mp4",
+                pathlib.Path(video_out_path) / f"task_{task_id}_ep_{episode_idx}_{suffix}_{task_segment}.mp4",
                 [np.asarray(x) for x in replay_images],
                 fps=10,
             )
 
             imageio.mimwrite(
-                pathlib.Path(gallery_vid_out_path) / f"task_{task_id}_ep_{episode_idx}_{task_segment}_{suffix}.mp4",
-                [np.asarray(x) for x in gallery_images],
+                pathlib.Path(wrist_vid_out_path) / f"task_{task_id}_ep_{episode_idx}_{suffix}_{task_segment}.mp4",
+                [np.asarray(x) for x in wrist_images],
                 fps=10,
             )
 
@@ -247,7 +271,7 @@ def eval_libero(args: Args) -> None:
                 "task": task_description,
                 "trial": episode_idx,
                 "success": bool(done),
-                "steps": t,
+                "diagnostics_report": diagnostics_report,
                 **safety,
             }
             episodes_file.write(json.dumps(record) + "\n")
