@@ -68,6 +68,17 @@ class Policy(BasePolicy):
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        # One random sequence per episode. Without this, the noise each call samples from comes from a
+        # key split once per call since the server started, so an episode's noise depends on how many
+        # calls every earlier episode made. A client sends "episode_seed" (an integer) with an episode's
+        # first call only; the sequence then restarts from it, so the episode gets the same noise in every
+        # run. Taken out before the transforms, which never see it. Without it nothing changes.
+        episode_seed = inputs.pop("episode_seed", None)
+        if episode_seed is not None:
+            if self._is_pytorch_model:
+                torch.manual_seed(int(episode_seed))       # the PyTorch model draws its noise from torch
+            else:
+                self._rng = jax.random.key(int(episode_seed))
         inputs = self._input_transform(inputs)
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
