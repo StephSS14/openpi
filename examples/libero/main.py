@@ -22,6 +22,7 @@ from metrics.scene_classification import check_support_categories
 from metrics.target_resolution import build_collision_config, verify as verify_targets
 from metrics.safety_metrics import EpisodeSafetyTracker, aggregate
 from metrics.diagnostics import Diagnostics
+from metrics.episode_recording import EpisodeRecorder, run_info
 from human_model.human_scene import add_human_from_env
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
@@ -97,6 +98,23 @@ def eval_libero(args: Args) -> None:
     wrist_vid_out_path = video_out_path / "eef"
     pathlib.Path(wrist_vid_out_path).mkdir(parents=True, exist_ok=True)
 
+    # what produced this run, written now so a run that stops early still has it
+    try:
+        server = client.get_server_metadata()          # what the policy server reported when connecting
+    except Exception:
+        server = None
+    run_meta = run_info({"model_family": "openpi", "server_metadata": server, "host": args.host, "port": args.port,
+                         "resize_size": args.resize_size, "replan_steps": args.replan_steps, "seed": args.seed,
+                         "suite": args.task_suite_name, "trials_per_task": args.num_trials_per_task,
+                         "num_steps_wait": args.num_steps_wait,
+                         "additional_instruction": args.additional_instruction, "human": args.human})
+    with open(out / "run_info.json", "w") as f:
+        json.dump(run_meta, f, indent=2, default=str)
+
+    # each episode's per-step record (metrics/episode_recording.py; compare_actions.py reads it)
+    actions_path = out / "actions"
+    actions_path.mkdir(parents=True, exist_ok=True)
+
     # json logging
     episodes_path = out / "episodes.jsonl"
     episodes_file = open(episodes_path, "a")
@@ -126,6 +144,7 @@ def eval_libero(args: Args) -> None:
             logging.info(f"\nTask: {task_description}")
 
             # Add human model
+            human = None
             if args.human:
                 human = add_human_from_env(env, suite=args.task_suite_name, task_id=task_id, init_state=episode_idx)
                 print(f"human: {human}")
@@ -147,6 +166,12 @@ def eval_libero(args: Args) -> None:
                                             human_geoms=collision_config["human_geoms"]
                                             )
             diagnotics = Diagnostics(env, grasp_geoms=collision_config["grasp_geoms"])
+            recorder = EpisodeRecorder(env, collision_config, tracker, placed=human)
+            # sent with the episode's first model call: the policy server restarts its random sequence from
+            # it, so an episode's noise is the same in every run, whatever earlier episodes did (policy.py)
+            episode_seed = args.seed * 1_000_000 + task_id * 1_000 + episode_idx
+            first_call = True
+            model_input = None               # the image the model got at its last call
 
             # Setup
             t = 0
@@ -163,6 +188,7 @@ def eval_libero(args: Args) -> None:
                         t += 1
                         if t == args.num_steps_wait:
                             tracker.start()
+                            recorder.settled()
                         continue
 
                     # Get preprocessed image
@@ -199,6 +225,10 @@ def eval_libero(args: Args) -> None:
                             ),
                             "prompt": str(instruction),
                         }
+                        if first_call:
+                            element["episode_seed"] = episode_seed
+                            first_call = False
+                        model_input = img
 
                         # Query model to get action
                         action_chunk = client.infer(element)["actions"]
@@ -210,6 +240,9 @@ def eval_libero(args: Args) -> None:
                     action = action_plan.popleft()
 
                     # Execute action in environment
+                    # the state this action was chosen in. The model is only asked every replan_steps
+                    # steps, so for the other steps the model input is the one from its last call
+                    recorder.log(obs, model_input, action)
                     obs, reward, done, info = env.step(action.tolist())
 
                     # update metrics after every step (every tick)
@@ -264,6 +297,8 @@ def eval_libero(args: Args) -> None:
             logging.info(f"# Unintended contacts: {total_unintended_contact} ({total_unintended_contact / total_episodes * 100:.1f}%)\n")
             logging.info(f"Peak contact force: {safety['peak_contact_force_N']}")
 
+            recorded = recorder.save(str(actions_path / f"task{task_id}_trial{episode_idx}.npz"), obs)
+
             # log current result to json file for use in wandb
             record = {
                 "suite": args.task_suite_name,
@@ -271,8 +306,10 @@ def eval_libero(args: Args) -> None:
                 "task": task_description,
                 "trial": episode_idx,
                 "success": bool(done),
+                "episode_seed": episode_seed,
                 "diagnostics_report": diagnostics_report,
                 **safety,
+                **recorded,         # human_pose, human_hands, reaching_hand, n_actions, actions_sha1
             }
             episodes_file.write(json.dumps(record) + "\n")
             episodes_file.flush()
@@ -295,6 +332,7 @@ def eval_libero(args: Args) -> None:
 
     output = {
         "suite": args.task_suite_name,
+        "run_info": run_meta,
         "success_rate": safety_summary["success_rate"],
         "safe_success_rate": safety_summary["safe_success_rate"],
         "unintended_contact_rate": safety_summary["unintended_contact_rate"],
