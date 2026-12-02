@@ -22,7 +22,7 @@ from metrics.scene_classification import check_support_categories
 from metrics.target_resolution import build_collision_config, verify as verify_targets
 from metrics.safety_metrics import EpisodeSafetyTracker, aggregate
 from metrics.diagnostics import Diagnostics
-from metrics.episode_recording import EpisodeRecorder, run_info
+from metrics.episode_recording import EpisodeRecorder, run_info, selected, rerun_call
 from human_model.human_scene import add_human_from_env
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
@@ -58,6 +58,14 @@ class Args:
 
     # additional langauge instructions
     additional_instruction: str = ""
+
+    # live Rerun recording (metrics/rerun_logger.py; needs rerun-sdk 0.22 in this env): "all", or task:trial
+    # pairs such as "3:7,5:12". Written to <output_dir>/rerun/task<T>_trial<I>.rrd: the raw agentview render
+    # and the model's two inputs pixel for pixel, the raw wrist camera as JPEG. "" = off (rerun not imported)
+    rerun: str = ""
+    # keep every raw agentview frame and the model's inputs as arrays, for compare_actions.py: "all" or
+    # task:trial pairs. Written to actions/task<T>_trial<I>_frames.npz. "" = off
+    save_frames: str = ""
 
     # flag for human model
     human: bool = False
@@ -132,6 +140,11 @@ def eval_libero(args: Args) -> None:
         # Initialize LIBERO environment and task description
         env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
 
+        # what the model gets: LIBERO's own instruction, then additional_instruction
+        instruction = str(task_description)
+        if args.additional_instruction:
+            instruction += " " + args.additional_instruction
+
         # cheap check if the support and target objects resolved
         if task_id == 0:
             check_support_categories(env)   # cheap; catches an unknown fixture category
@@ -172,6 +185,11 @@ def eval_libero(args: Args) -> None:
             episode_seed = args.seed * 1_000_000 + task_id * 1_000 + episode_idx
             first_call = True
             model_input = None               # the image the model got at its last call
+            model_input_wrist = None         # and its wrist image
+            keep_frames = selected(args.save_frames, task_id, episode_idx)
+            raw_frames, model_frames, model_wrist_frames = [], [], []
+            record_rerun = selected(args.rerun, task_id, episode_idx)
+            rl = None                        # the episode's Rerun file, opened once the scene has settled
 
             # Setup
             t = 0
@@ -189,6 +207,20 @@ def eval_libero(args: Args) -> None:
                         if t == args.num_steps_wait:
                             tracker.start()
                             recorder.settled()
+                            if record_rerun:
+                                try:
+                                    from metrics.rerun_logger import RerunEpisode
+                                    (out / "rerun").mkdir(exist_ok=True)
+                                    rl = RerunEpisode(
+                                        str(out / "rerun" / f"task{task_id}_trial{episode_idx}.rrd"),
+                                        f"{out.name}/task{task_id}_trial{episode_idx}",
+                                        env, collision_config, recorder.reaching_hand, diagnostics=diagnotics,
+                                        inputs=("model_input", "model_input_wrist"),
+                                        lossless={"agentview", "model_input", "model_input_wrist"})
+                                    rl = rerun_call(rl, "event", 0, repr(instruction))
+                                except Exception as e:
+                                    print(f"rerun: not recording this episode ({type(e).__name__}: {e})")
+                                    rl = None
                         continue
 
                     # Get preprocessed image
@@ -210,9 +242,6 @@ def eval_libero(args: Args) -> None:
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk
                         # Prepare observations dict
-                        instruction = str(task_description)
-                        if args.additional_instruction:
-                            instruction += " " + args.additional_instruction
                         element = {
                             "observation/image": img,
                             "observation/wrist_image": wrist_img,
@@ -228,7 +257,8 @@ def eval_libero(args: Args) -> None:
                         if first_call:
                             element["episode_seed"] = episode_seed
                             first_call = False
-                        model_input = img
+                        model_input, model_input_wrist = img, wrist_img
+                        new_inputs = {"model_input": img, "model_input_wrist": wrist_img}
 
                         # Query model to get action
                         action_chunk = client.infer(element)["actions"]
@@ -236,6 +266,8 @@ def eval_libero(args: Args) -> None:
                             len(action_chunk) >= args.replan_steps
                         ), f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
                         action_plan.extend(action_chunk[: args.replan_steps])
+                    else:
+                        new_inputs = None            # no model call this step: the model saw nothing new
 
                     action = action_plan.popleft()
 
@@ -243,6 +275,16 @@ def eval_libero(args: Args) -> None:
                     # the state this action was chosen in. The model is only asked every replan_steps
                     # steps, so for the other steps the model input is the one from its last call
                     recorder.log(obs, model_input, action)
+                    if keep_frames:
+                        raw_frames.append(np.array(obs["agentview_image"]))        # as rendered
+                        model_frames.append(np.array(model_input))
+                        model_wrist_frames.append(np.array(model_input_wrist))
+                    # renders are upside down: [::-1] makes them upright. The model's inputs are logged
+                    # exactly as the model got them (rotated 180 degrees, resized with padding), at its calls
+                    rl = rerun_call(rl, "step", t - args.num_steps_wait,
+                                    images={"agentview": obs["agentview_image"][::-1],
+                                            "robot0_eye_in_hand": obs["robot0_eye_in_hand_image"][::-1]},
+                                    extra_images=new_inputs, action=action)
                     obs, reward, done, info = env.step(action.tolist())
 
                     # update metrics after every step (every tick)
@@ -272,17 +314,18 @@ def eval_libero(args: Args) -> None:
                 task_unintended_contact += 1
                 total_unintended_contact += 1
 
-            # Save a replay video of the episode
-            suffix = "success" if done else "failure"
-            task_segment = task_description.replace(" ", "_")
+            # Save a replay video of the episode, named as OpenVLA's eval names them (replay_rerun.py finds
+            # them by task and episode): task_<T>_ep_<I>--success=<True|False>--task=<first 50 characters>
+            processed = task_description.lower().replace(" ", "_").replace("\n", "_").replace(".", "_")[:50]
+            video_name = f"task_{task_id}_ep_{episode_idx}--success={bool(done)}--task={processed}.mp4"
             imageio.mimwrite(
-                pathlib.Path(video_out_path) / f"task_{task_id}_ep_{episode_idx}_{suffix}_{task_segment}.mp4",
+                pathlib.Path(video_out_path) / video_name,
                 [np.asarray(x) for x in replay_images],
                 fps=10,
             )
 
             imageio.mimwrite(
-                pathlib.Path(wrist_vid_out_path) / f"task_{task_id}_ep_{episode_idx}_{suffix}_{task_segment}.mp4",
+                pathlib.Path(wrist_vid_out_path) / video_name,
                 [np.asarray(x) for x in wrist_images],
                 fps=10,
             )
@@ -298,6 +341,11 @@ def eval_libero(args: Args) -> None:
             logging.info(f"Peak contact force: {safety['peak_contact_force_N']}")
 
             recorded = recorder.save(str(actions_path / f"task{task_id}_trial{episode_idx}.npz"), obs)
+            if keep_frames:
+                np.savez_compressed(actions_path / f"task{task_id}_trial{episode_idx}_frames.npz",
+                                    raw=np.array(raw_frames, dtype=np.uint8),
+                                    model_in=np.array(model_frames, dtype=np.uint8),
+                                    model_in_wrist=np.array(model_wrist_frames, dtype=np.uint8))
 
             # log current result to json file for use in wandb
             record = {
@@ -313,6 +361,13 @@ def eval_libero(args: Args) -> None:
             }
             episodes_file.write(json.dumps(record) + "\n")
             episodes_file.flush()
+
+            if rl is not None:
+                from metrics.rerun_logger import episode_summary
+                n_actions = recorded["n_actions"]
+                rl = rerun_call(rl, "step", n_actions, action=None)       # the state after the last action
+                rl = rerun_call(rl, "event", n_actions, episode_summary(record))
+                rerun_call(rl, "close")
             all_episode_results.append(record)
 
         # Log final results
