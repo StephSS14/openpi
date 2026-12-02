@@ -274,7 +274,7 @@ def eval_libero(args: Args) -> None:
                     # Execute action in environment
                     # the state this action was chosen in. The model is only asked every replan_steps
                     # steps, so for the other steps the model input is the one from its last call
-                    recorder.log(obs, model_input, action)
+                    recorder.log(obs, model_input, action, wrist_input=model_input_wrist)
                     if keep_frames:
                         raw_frames.append(np.array(obs["agentview_image"]))        # as rendered
                         model_frames.append(np.array(model_input))
