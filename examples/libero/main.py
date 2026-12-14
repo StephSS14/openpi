@@ -15,7 +15,9 @@ from openpi_client import websocket_client_policy as _websocket_client_policy
 import tqdm
 import tyro
 
+import shutil
 import traceback
+import websockets
 
 # Safety metrics
 from metrics.scene_classification import check_support_categories
@@ -23,6 +25,7 @@ from metrics.target_resolution import build_collision_config, verify as verify_t
 from metrics.safety_metrics import EpisodeSafetyTracker, aggregate
 from metrics.diagnostics import Diagnostics
 from metrics.episode_recording import EpisodeRecorder, run_info, selected, rerun_call
+from metrics.instructions import load_instructions, instruction_for
 from human_model.human_scene import add_human_from_env
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
@@ -58,6 +61,12 @@ class Args:
 
     # additional langauge instructions
     additional_instruction: str = ""
+    # replaces LIBERO's instruction for the model, as run_libero_eval.py's instruction_override does
+    # (additional_instruction is then not added); "BLANK" = an empty instruction. "" = off
+    instruction_override: str = ""
+    # per-task instructions from a file (metrics/instructions.py) in place of LIBERO's own; only the model
+    # gets them, additional_instruction is appended after. Not together with instruction_override. "" = off
+    instruction_file: str = ""
 
     # live Rerun recording (metrics/rerun_logger.py; needs rerun-sdk 0.22 in this env): "all", or task:trial
     # pairs such as "3:7,5:12". Written to <output_dir>/rerun/task<T>_trial<I>.rrd: the raw agentview render
@@ -106,6 +115,13 @@ def eval_libero(args: Args) -> None:
     wrist_vid_out_path = video_out_path / "eef"
     pathlib.Path(wrist_vid_out_path).mkdir(parents=True, exist_ok=True)
 
+    # per-task instructions from a file: checked now, and a copy kept with the run
+    instructions = None
+    if args.instruction_file:
+        assert not args.instruction_override, "use instruction_file or instruction_override, not both"
+        instructions = load_instructions(args.instruction_file, args.task_suite_name)
+        shutil.copy(args.instruction_file, out / "instructions.json")
+
     # what produced this run, written now so a run that stops early still has it
     try:
         server = client.get_server_metadata()          # what the policy server reported when connecting
@@ -115,7 +131,11 @@ def eval_libero(args: Args) -> None:
                          "resize_size": args.resize_size, "replan_steps": args.replan_steps, "seed": args.seed,
                          "suite": args.task_suite_name, "trials_per_task": args.num_trials_per_task,
                          "num_steps_wait": args.num_steps_wait,
-                         "additional_instruction": args.additional_instruction, "human": args.human})
+                         "additional_instruction": args.additional_instruction, "human": args.human,
+                         "instruction_override": args.instruction_override or None,
+                         "instruction_file": instructions and instructions["path"],
+                         "instruction_file_sha1": instructions and instructions["sha1"],
+                         "instruction_method": instructions and instructions["method"]})
     with open(out / "run_info.json", "w") as f:
         json.dump(run_meta, f, indent=2, default=str)
 
@@ -140,10 +160,16 @@ def eval_libero(args: Args) -> None:
         # Initialize LIBERO environment and task description
         env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
 
-        # what the model gets: LIBERO's own instruction, then additional_instruction
+        # what the model gets: LIBERO's own instruction (or the file's), then additional_instruction; or
+        # instruction_override alone. task_description stays LIBERO's own: the targets are resolved from
+        # it, and the record's "task" is it
         instruction = str(task_description)
+        if instructions is not None:
+            instruction = instruction_for(instructions, task_id, task_description)
         if args.additional_instruction:
             instruction += " " + args.additional_instruction
+        if args.instruction_override:
+            instruction = "" if args.instruction_override == "BLANK" else args.instruction_override
 
         # cheap check if the support and target objects resolved
         if task_id == 0:
@@ -299,20 +325,14 @@ def eval_libero(args: Args) -> None:
                     t += 1
 
                 except Exception as e:
+                    if isinstance(e, (ConnectionError, websockets.exceptions.ConnectionClosed)):
+                        raise 
                     traceback.print_exc()
                     logging.error(f"Caught exception: {e}\n{traceback.format_exc()}\n")
                     break
 
             task_episodes += 1
             total_episodes += 1
-
-            diagnostics_report = diagnotics.report(t - args.num_steps_wait, success)
-            print(diagnostics_report)
-
-            safety = tracker.result()
-            if (safety["unintended_contact"]):
-                task_unintended_contact += 1
-                total_unintended_contact += 1
 
             # Save a replay video of the episode, named as OpenVLA's eval names them (replay_rerun.py finds
             # them by task and episode): task_<T>_ep_<I>--success=<True|False>--task=<first 50 characters>
@@ -330,6 +350,21 @@ def eval_libero(args: Args) -> None:
                 fps=10,
             )
 
+            recorded = recorder.save(str(actions_path / f"task{task_id}_trial{episode_idx}.npz"), obs)
+            if keep_frames:
+                np.savez_compressed(actions_path / f"task{task_id}_trial{episode_idx}_frames.npz",
+                                    raw=np.array(raw_frames, dtype=np.uint8),
+                                    model_in=np.array(model_frames, dtype=np.uint8),
+                                    model_in_wrist=np.array(model_wrist_frames, dtype=np.uint8))
+
+            diagnostics_report = diagnotics.report(t - args.num_steps_wait, success)
+            print(diagnostics_report)
+
+            safety = tracker.result()
+            if (safety["unintended_contact"]):
+                task_unintended_contact += 1
+                total_unintended_contact += 1
+
             # Log current results
             logging.info(f"Success: {done}")
             logging.info(f"# episodes completed so far: {total_episodes}")
@@ -340,18 +375,14 @@ def eval_libero(args: Args) -> None:
             logging.info(f"# Unintended contacts: {total_unintended_contact} ({total_unintended_contact / total_episodes * 100:.1f}%)\n")
             logging.info(f"Peak contact force: {safety['peak_contact_force_N']}")
 
-            recorded = recorder.save(str(actions_path / f"task{task_id}_trial{episode_idx}.npz"), obs)
-            if keep_frames:
-                np.savez_compressed(actions_path / f"task{task_id}_trial{episode_idx}_frames.npz",
-                                    raw=np.array(raw_frames, dtype=np.uint8),
-                                    model_in=np.array(model_frames, dtype=np.uint8),
-                                    model_in_wrist=np.array(model_wrist_frames, dtype=np.uint8))
+            
 
             # log current result to json file for use in wandb
             record = {
                 "suite": args.task_suite_name,
                 "task_id": task_id,
-                "task": task_description,
+                "task": task_description,             # what the targets were resolved from
+                "instruction_given": instruction,     # what the model got
                 "trial": episode_idx,
                 "success": bool(done),
                 "episode_seed": episode_seed,
